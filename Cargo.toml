@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/media-source",
+    "crates/publisher-ffmpeg",
+    "crates/engine",
+    "crates/cli",
+    "crates/gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+sb-core = { path = "crates/core" }
+sb-media-source = { path = "crates/media-source" }
+sb-publisher-ffmpeg = { path = "crates/publisher-ffmpeg" }
+sb-engine = { path = "crates/engine" }
+
+# Async & concurrency
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+crossbeam-channel = "0.5"
+
+# Serialization & errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# Logging & CLI
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+
+# FFmpeg SDK (matches system FFmpeg 8.0)
+rsmpeg = { version = "0.18", features = ["ffmpeg8", "link_system_ffmpeg"] }
+
+# Protocol telemetry (DNS / TCP / TLS / RTMP handshake)
+url = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+
+# GUI (egui)
+eframe = "0.38"
+egui = "0.38"
+egui_extras = "0.38"
+rfd = "0.18"

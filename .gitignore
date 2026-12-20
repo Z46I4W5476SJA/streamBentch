@@ -1,0 +1,44 @@
+# Rust build artifacts
+/target
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Local databases & runtime data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Logs & bench reports
+*.log
+/logs/
+/reports/
+
+# Test media assets (avoid committing large video files)
+*.mp4
+*.flv
+*.ts
+*.mkv
+*.avi
+*.mov
+*.h264
+*.h265
+
+# Environment & local config
+.env
+.env.*
+!.env.example
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db

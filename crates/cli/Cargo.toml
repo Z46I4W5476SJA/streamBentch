@@ -1,0 +1,18 @@
+[package]
+name = "sb-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "streambench-cli"
+path = "src/main.rs"
+
+[dependencies]
+sb-core.workspace = true
+sb-engine.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

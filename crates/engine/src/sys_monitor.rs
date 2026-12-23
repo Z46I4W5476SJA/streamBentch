@@ -7,7 +7,9 @@ pub struct SystemSnapshot {
 
 #[derive(Debug, Default)]
 pub struct SystemMonitor {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     prev_total: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     prev_idle: u64,
 }
 

@@ -28,7 +28,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
-          dnf -y -q install gcc gcc-c++ make binutils pkgconf-pkg-config clang clang-devel git tar xz gzip gnupg2 diffutils findutils perl-core
+          dnf -y -q install gcc gcc-c++ make binutils pkgconf-pkg-config python3.11-pip git tar xz gzip gnupg2 diffutils findutils perl-core
+          # bindgen 0.71 cannot resolve some forward declarations with libclang 22.
+          python3.11 -m pip install --only-binary=:all: --no-deps --target=/opt/bindgen libclang==18.1.1
+          test -f /opt/bindgen/clang/native/libclang.so
+          echo "LIBCLANG_PATH=/opt/bindgen/clang/native" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-isystem $(gcc -print-file-name=include)" >> "$GITHUB_ENV"
           curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/rustup.sh
           sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"

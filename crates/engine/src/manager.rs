@@ -3,11 +3,12 @@ use crate::scheduler::RampUpScheduler;
 use crate::sys_monitor::SystemMonitor;
 use crossbeam_channel::{RecvTimeoutError, unbounded};
 use sb_core::{
-    BenchConfig, BenchError, DashboardSnapshot, PublishHandle, Publisher, PublisherEvent, Result,
-    StreamTarget,
+    BenchConfig, BenchError, BenchMode, DashboardSnapshot, PublishHandle, Publisher,
+    PublisherEvent, Result, StreamTarget,
 };
 use sb_media_source::SharedMediaSource;
 use sb_publisher_ffmpeg::FfmpegPublisher;
+use sb_puller_ffmpeg::FfmpegPuller;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -34,9 +35,13 @@ impl BenchEngine {
     }
 
     pub fn start(&mut self, config: &BenchConfig) -> Result<()> {
-        if config.concurrency == 0 || config.concurrency > 100 {
+        let max_concurrency = match config.mode {
+            BenchMode::Push => 100,
+            BenchMode::Pull => 300,
+        };
+        if config.concurrency == 0 || config.concurrency > max_concurrency {
             return Err(BenchError::InvalidConfig(format!(
-                "并发路数需在 1..=100 之间，当前为 {}",
+                "并发路数需在 1..={max_concurrency} 之间，当前为 {}",
                 config.concurrency
             )));
         }
@@ -44,8 +49,11 @@ impl BenchEngine {
         // 先停止旧会话
         self.stop_all();
 
-        // 1. 一次性解封装测试素材到共享只读内存
-        let source = SharedMediaSource::load(&config.media_path)?;
+        // 1. 推流模式：一次性解封装测试素材到共享只读内存；拉流模式无需本地素材
+        let source = match config.mode {
+            BenchMode::Push => Some(SharedMediaSource::load(&config.media_path)?),
+            BenchMode::Pull => None,
+        };
 
         let global_cancel = Arc::new(AtomicBool::new(false));
         self.global_cancel = global_cancel.clone();
@@ -53,6 +61,7 @@ impl BenchEngine {
         {
             let mut agg = self.aggregator.write().expect("aggregator lock poisoned");
             agg.clear();
+            agg.set_mode(config.mode);
             agg.set_stall_threshold_ms(config.stall_threshold_ms);
             for i in 1..=config.concurrency {
                 let url = config.url_template.replace("{index}", &format!("{i:03}"));
@@ -98,9 +107,11 @@ impl BenchEngine {
             })
             .map_err(|e| BenchError::Publisher(format!("创建聚合线程失败: {e}")))?;
 
-        // 3. 按阶梯加压策略为每路启动独立推流线程
+        // 3. 按阶梯加压策略为每路启动独立推流/拉流线程
         let scheduler = RampUpScheduler::new(config.ramp_up.clone());
+        let mode = config.mode;
         let loop_media = config.loop_media;
+        let rtsp_transport = config.rtsp_transport;
         let auto_reconnect = config.auto_reconnect;
         let reconnect_base_ms = config.reconnect_interval_ms.max(200);
         let max_reconnects = config.max_reconnects;
@@ -120,16 +131,29 @@ impl BenchEngine {
             let tx_clone = event_tx.clone();
             let agg_clone = self.aggregator.clone();
             let global_cancel_clone = global_cancel.clone();
+            let thread_name = match mode {
+                BenchMode::Push => format!("sb-pub-{stream_id:03}"),
+                BenchMode::Pull => format!("sb-pull-{stream_id:03}"),
+            };
 
             std::thread::Builder::new()
-                .name(format!("sb-pub-{stream_id:03}"))
+                .name(thread_name)
                 .spawn(move || {
                     // 阶梯延迟等待（可随时中断）
                     if !wait_interruptible(start_delay, &handle, &global_cancel_clone) {
                         return;
                     }
 
-                    let publisher = FfmpegPublisher::new(source_clone, loop_media, io_timeout_ms);
+                    let worker: Box<dyn Publisher> = match mode {
+                        BenchMode::Push => Box::new(FfmpegPublisher::new(
+                            source_clone.expect("push mode requires media source"),
+                            loop_media,
+                            io_timeout_ms,
+                        )),
+                        BenchMode::Pull => {
+                            Box::new(FfmpegPuller::new(io_timeout_ms, rtsp_transport))
+                        }
+                    };
                     let mut consecutive_failures: u32 = 0;
 
                     loop {
@@ -150,7 +174,7 @@ impl BenchEngine {
                         let tx_cb = tx_clone.clone();
                         let started_ok = Arc::new(AtomicBool::new(false));
                         let started_ok_cb = started_ok.clone();
-                        let run_res = publisher.run(
+                        let run_res = worker.run(
                             target,
                             handle.clone(),
                             Box::new(move |ev| {
@@ -168,7 +192,7 @@ impl BenchEngine {
                         match run_res {
                             Ok(()) => break,
                             Err(err) => {
-                                warn!(stream_id, error = %err, "单路推流异常退出");
+                                warn!(stream_id, ?mode, error = %err, "单路任务异常退出");
                                 if !auto_reconnect {
                                     break;
                                 }

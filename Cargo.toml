@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/media-source",
     "crates/publisher-ffmpeg",
+    "crates/puller-ffmpeg",
     "crates/engine",
     "crates/cli",
     "crates/gui",
@@ -19,6 +20,7 @@ license = "MIT OR Apache-2.0"
 sb-core = { path = "crates/core" }
 sb-media-source = { path = "crates/media-source" }
 sb-publisher-ffmpeg = { path = "crates/publisher-ffmpeg" }
+sb-puller-ffmpeg = { path = "crates/puller-ffmpeg" }
 sb-engine = { path = "crates/engine" }
 
 # Async & concurrency

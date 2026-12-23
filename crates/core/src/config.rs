@@ -29,17 +29,48 @@ pub struct StreamTarget {
     pub format: Option<String>,
 }
 
+/// 压测运行模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BenchMode {
+    /// 推流压测（向服务端推送本地素材）
+    #[default]
+    Push,
+    /// 拉流压测（零解码拉取直播流，检测服务端分发与阻塞）
+    Pull,
+}
+
+/// RTSP 传输协议
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RtspTransport {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl RtspTransport {
+    pub fn as_ffmpeg_str(&self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
 /// 压测任务全局配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchConfig {
-    /// 测试素材文件路径
+    /// 压测模式（推流 / 拉流）
+    pub mode: BenchMode,
+    /// 测试素材文件路径（仅推流模式需要）
     pub media_path: PathBuf,
-    /// 并发路数（建议 <= 100）
+    /// 并发路数（推流建议 <= 100，拉流建议 <= 300）
     pub concurrency: usize,
-    /// 推流地址模板，支持 `{index}` 占位符，如 `rtmp://127.0.0.1/live/stream_{index}`
+    /// 推流/拉流地址模板，支持 `{index}` 占位符，如 `rtmp://127.0.0.1/live/stream_{index}`
     pub url_template: String,
-    /// 是否无限循环素材
+    /// 是否无限循环素材（仅推流模式有效）
     pub loop_media: bool,
+    /// RTSP 拉流传输方式（仅拉流模式 RTSP 生效）
+    pub rtsp_transport: RtspTransport,
     /// 压测持续时间（None 表示手动停止）
     pub duration: Option<Duration>,
     /// 阶梯加压配置
@@ -50,7 +81,7 @@ pub struct BenchConfig {
     pub reconnect_interval_ms: u64,
     /// 最大连续重连次数（0 表示无限重连）
     pub max_reconnects: u32,
-    /// 单帧发送阻塞判定阈值（毫秒，默认 50ms）
+    /// 阻塞判定阈值（毫秒，推流默认 50ms，拉流建议 300ms）
     pub stall_threshold_ms: u64,
     /// 单次网络操作超时（毫秒）
     pub io_timeout_ms: u64,
@@ -59,10 +90,12 @@ pub struct BenchConfig {
 impl Default for BenchConfig {
     fn default() -> Self {
         Self {
+            mode: BenchMode::Push,
             media_path: PathBuf::new(),
             concurrency: 10,
             url_template: "rtmp://127.0.0.1/live/stream_{index}".to_string(),
             loop_media: true,
+            rtsp_transport: RtspTransport::Tcp,
             duration: None,
             ramp_up: RampUpConfig::default(),
             auto_reconnect: true,

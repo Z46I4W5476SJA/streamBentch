@@ -1,7 +1,7 @@
 use crate::sys_monitor::SystemSnapshot;
 use sb_core::{
-    BenchLogEntry, ConnectionTiming, DashboardSnapshot, LogLevel, MediaMetrics, ProtocolStage,
-    PublisherEvent, StreamMetrics, StreamState,
+    BenchLogEntry, BenchMode, ConnectionTiming, DashboardSnapshot, LogLevel, MediaMetrics,
+    ProtocolStage, PublisherEvent, StreamMetrics, StreamState,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,8 +67,20 @@ struct StreamTracker {
     session_started_instant: Option<Instant>,
     /// (墙钟采样点, 载荷字节数, 当前累计媒体时间 us)
     recent_samples: VecDeque<(Instant, u64, u64)>,
-    /// 最近 256 帧写入耗时（微秒）
+    /// 最近 256 帧写入/读取耗时（微秒）
     recent_write_us: VecDeque<u64>,
+    /// 拉流：最近 256 个相邻视频包到达间隔（微秒）
+    recent_video_gap_us: VecDeque<u64>,
+    /// 拉流：最近 2 秒内收到的视频帧时间戳（计算 FPS）
+    recent_video_frames: VecDeque<Instant>,
+    /// 拉流：最近一次收到任意音视频包的墙钟时间（用于无包死等实时阻塞检测）
+    last_packet_at: Option<Instant>,
+    /// 拉流：历史最大媒体时间（微秒，单调不减，避免 B 帧 PTS 乱序导致倍速倒退抖动）
+    pull_max_media_time_us: u64,
+    /// 拉流：稳定期相对落后的参考基准
+    pull_lag_ref: Option<(Instant, u64)>,
+    /// 慢吐/落后条件连续成立的起点（防单批包到达瞬间 1ms 锯齿误报）
+    slow_condition_since: Option<Instant>,
 }
 
 impl StreamTracker {
@@ -93,6 +105,12 @@ impl StreamTracker {
             session_started_instant: None,
             recent_samples: VecDeque::with_capacity(256),
             recent_write_us: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
+            recent_video_gap_us: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
+            recent_video_frames: VecDeque::with_capacity(128),
+            last_packet_at: None,
+            pull_max_media_time_us: 0,
+            pull_lag_ref: None,
+            slow_condition_since: None,
         }
     }
 
@@ -112,9 +130,15 @@ impl StreamTracker {
 
     fn reset_active_window(&mut self) {
         self.recent_samples.clear();
+        self.recent_video_frames.clear();
+        self.last_packet_at = None;
+        self.pull_max_media_time_us = 0;
+        self.pull_lag_ref = None;
+        self.slow_condition_since = None;
         self.metrics.media.current_bitrate_kbps = 0.0;
         self.metrics.media.push_speed = 0.0;
         self.metrics.media.pacing_lag_ms = 0.0;
+        self.metrics.media.video_fps = 0.0;
     }
 
     fn record_packet(
@@ -157,6 +181,93 @@ impl StreamTracker {
         self.recent_write_us.push_back(write_us);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_pull_packet(
+        &mut self,
+        now: Instant,
+        is_video: bool,
+        is_keyframe: bool,
+        bytes: u64,
+        read_us: u64,
+        media_time_us: Option<u64>,
+        video_gap_us: Option<u64>,
+        pts_jumped: bool,
+        av_sync_drift_us: Option<u64>,
+        stall_threshold_us: u64,
+    ) {
+        if self.started_at.is_none() {
+            self.started_at = Some(now);
+        }
+        self.last_packet_at = Some(now);
+
+        if is_video {
+            self.metrics.media.video_frames_sent += 1;
+            self.recent_video_frames.push_back(now);
+        } else {
+            self.metrics.media.audio_frames_sent += 1;
+        }
+        if is_keyframe {
+            self.metrics.media.keyframes_sent += 1;
+        }
+        if pts_jumped {
+            self.metrics.media.pts_jump_count += 1;
+        }
+        if let Some(drift) = av_sync_drift_us {
+            self.metrics.media.av_sync_drift_ms = drift as f64 / 1000.0;
+        }
+
+        self.metrics.media.media_bytes_sent += bytes;
+        self.session_bytes_sent += bytes;
+
+        let effective_stall_us = video_gap_us.unwrap_or(0).max(read_us);
+        if effective_stall_us > stall_threshold_us {
+            self.metrics.media.write_stall_count += 1;
+            self.metrics.media.read_stall_total_ms += effective_stall_us as f64 / 1000.0;
+        }
+
+        // 使用单调不减的媒体进度，避免 B 帧 PTS 乱序导致 push_speed 在同一毫秒内来回抖动
+        let mt = match media_time_us {
+            Some(v) => {
+                if v > self.pull_max_media_time_us {
+                    self.pull_max_media_time_us = v;
+                }
+                self.pull_max_media_time_us
+            }
+            None => self.pull_max_media_time_us,
+        };
+
+        // 起播预热 1.5s 后建立稳定期基准，避免 GOP Cache 瞬间追帧干扰接收落后计算
+        if let Some(start) = self.started_at {
+            if now.saturating_duration_since(start).as_secs_f64() >= 1.5 {
+                let (ref_wall, ref_media) = *self.pull_lag_ref.get_or_insert((now, mt));
+                let wall_delta = now.saturating_duration_since(ref_wall).as_micros() as u64;
+                let media_delta = mt.saturating_sub(ref_media);
+                let lag_us = wall_delta.saturating_sub(media_delta);
+                self.metrics.media.pacing_lag_ms = lag_us as f64 / 1000.0;
+                // 若拉流追平或超前实时进度，前移基准点
+                if media_delta > wall_delta {
+                    self.pull_lag_ref = Some((now, mt));
+                    self.metrics.media.pacing_lag_ms = 0.0;
+                }
+            }
+        }
+
+        self.recent_samples.push_back((now, bytes, mt));
+        self.prune_window(now);
+
+        if self.recent_write_us.len() >= MAX_LATENCY_SAMPLES {
+            self.recent_write_us.pop_front();
+        }
+        self.recent_write_us.push_back(read_us);
+
+        if let Some(gap) = video_gap_us {
+            if self.recent_video_gap_us.len() >= MAX_LATENCY_SAMPLES {
+                self.recent_video_gap_us.pop_front();
+            }
+            self.recent_video_gap_us.push_back(gap);
+        }
+    }
+
     fn prune_window(&mut self, now: Instant) {
         while let Some(&(ts, _, _)) = self.recent_samples.front() {
             if now.saturating_duration_since(ts) > BITRATE_WINDOW {
@@ -165,10 +276,22 @@ impl StreamTracker {
                 break;
             }
         }
+        while let Some(&ts) = self.recent_video_frames.front() {
+            if now.saturating_duration_since(ts) > BITRATE_WINDOW {
+                self.recent_video_frames.pop_front();
+            } else {
+                break;
+            }
+        }
     }
 
     /// 计算瞬时指标并在状态发生边沿切换时返回提示信息
-    fn evaluate_backpressure(&mut self, now: Instant) -> Option<(LogLevel, String)> {
+    fn evaluate_backpressure(
+        &mut self,
+        now: Instant,
+        mode: BenchMode,
+        stall_threshold_us: u64,
+    ) -> Option<(LogLevel, String)> {
         self.prune_window(now);
 
         // 实时刷新当前连续推流时长（仅在连续推流进行中累加）
@@ -242,7 +365,7 @@ impl StreamTracker {
             }
         }
 
-        // 4. 写入耗时 P95 / P99 / Max（近 256 帧）
+        // 4. 写入/读取耗时 P95 / P99 / Max（近 256 帧）
         if !self.recent_write_us.is_empty() {
             let mut sorted: Vec<u64> = self.recent_write_us.iter().copied().collect();
             sorted.sort_unstable();
@@ -253,7 +376,44 @@ impl StreamTracker {
             self.metrics.media.write_max_ms = *sorted.last().unwrap() as f64 / 1000.0;
         }
 
-        // 5. 背压状态机判定（2 秒冷启动预热期 + 滞回恢复）
+        if mode == BenchMode::Pull {
+            self.metrics.media.video_fps = if self.recent_video_frames.is_empty() {
+                0.0
+            } else {
+                self.recent_video_frames.len() as f64 / denom_secs
+            };
+            if let Some(&max_gap) = self.recent_video_gap_us.iter().max() {
+                self.metrics.media.video_gap_max_ms = max_gap as f64 / 1000.0;
+            }
+
+            // 拉流无包死等实时检测：即使 av_read_frame 尚未触发超时，也能在超过阻塞阈值瞬间立刻标红
+            let silent_us = self
+                .last_packet_at
+                .or(self.started_at)
+                .map(|t| now.saturating_duration_since(t).as_micros() as u64)
+                .unwrap_or(0);
+            let silent_stalled = matches!(
+                self.metrics.state,
+                StreamState::Publishing | StreamState::Stalled
+            ) && silent_us > stall_threshold_us;
+
+            if silent_stalled {
+                let silent_ms = silent_us as f64 / 1000.0;
+                if self.metrics.media.write_max_ms < silent_ms {
+                    self.metrics.media.write_max_ms = silent_ms;
+                }
+                if self.metrics.state == StreamState::Publishing {
+                    self.metrics.state = StreamState::Stalled;
+                    return Some((
+                        LogLevel::Warn,
+                        format!("检测到拉流无数据阻塞（已连续 {silent_ms:.0} ms 未收到新包）"),
+                    ));
+                }
+                return None;
+            }
+        }
+
+        // 5. 背压/阻塞状态机判定（2 秒冷启动预热期 + 滞回恢复）
         let warmed_up = self
             .started_at
             .map(|s| now.saturating_duration_since(s).as_secs_f64() >= WARMUP_SECS)
@@ -261,32 +421,68 @@ impl StreamTracker {
             && win_wall_secs >= 1.0;
 
         if !warmed_up {
+            // 若拉流在预热期内曾因无包进入 Stalled，现已恢复来包则回切拉流中
+            if mode == BenchMode::Pull && self.metrics.state == StreamState::Stalled {
+                self.metrics.state = StreamState::Publishing;
+                return Some((LogLevel::Info, "拉流恢复接收数据".to_string()));
+            }
             return None;
         }
 
         let speed = self.metrics.media.push_speed;
         let lag = self.metrics.media.pacing_lag_ms;
+        // 拉流模式下 SRS 合并写会产生周期性锯齿延迟（批次首包到尾包仅隔数毫秒），
+        // 因此拉流落后告警阈值随 stall_threshold_ms 联动放宽，避免单批首包 3ms 瞬间误报
+        let pull_lag_threshold_ms = ((stall_threshold_us as f64 / 1000.0) * 2.0).max(800.0);
 
         match self.metrics.state {
             StreamState::Publishing => {
-                if speed < 0.92 || lag >= 500.0 {
-                    self.metrics.state = StreamState::Stalled;
-                    return Some((
-                        LogLevel::Warn,
-                        format!(
-                            "检测到推流背压/卡顿（倍速 {speed:.2}x，积压 {lag:.0} ms，峰值 {:.1} ms）",
-                            self.metrics.media.write_max_ms
-                        ),
-                    ));
+                let is_slow = match mode {
+                    BenchMode::Push => speed < 0.92 || lag >= 500.0,
+                    BenchMode::Pull => speed < 0.92 || lag >= pull_lag_threshold_ms,
+                };
+                if is_slow {
+                    let since = *self.slow_condition_since.get_or_insert(now);
+                    // 拉流模式下要求慢吐/落后持续超过 800ms 才降级，过滤单批首包 1ms 瞬时抖动
+                    let dwell_ok = match mode {
+                        BenchMode::Push => true,
+                        BenchMode::Pull => now.saturating_duration_since(since) >= Duration::from_millis(800),
+                    };
+                    if dwell_ok {
+                        self.metrics.state = StreamState::Stalled;
+                        self.slow_condition_since = None;
+                        let msg = match mode {
+                            BenchMode::Push => format!(
+                                "检测到推流背压/卡顿（倍速 {speed:.2}x，积压 {lag:.0} ms，峰值 {:.1} ms）",
+                                self.metrics.media.write_max_ms
+                            ),
+                            BenchMode::Pull => format!(
+                                "检测到拉流慢吐/阻塞（倍速 {speed:.2}x，落后 {lag:.0} ms，峰值 {:.1} ms）",
+                                self.metrics.media.write_max_ms
+                            ),
+                        };
+                        return Some((LogLevel::Warn, msg));
+                    }
+                } else {
+                    self.slow_condition_since = None;
                 }
             }
             StreamState::Stalled => {
-                if speed >= 0.95 && lag < 200.0 {
+                let recovered = match mode {
+                    BenchMode::Push => speed >= 0.95 && lag < 250.0,
+                    BenchMode::Pull => speed >= 0.95 && lag < pull_lag_threshold_ms * 0.5,
+                };
+                if recovered {
                     self.metrics.state = StreamState::Publishing;
-                    return Some((
-                        LogLevel::Info,
-                        format!("推流恢复流畅（倍速 {speed:.2}x，积压 {lag:.0} ms）"),
-                    ));
+                    let msg = match mode {
+                        BenchMode::Push => {
+                            format!("推流恢复流畅（倍速 {speed:.2}x，积压 {lag:.0} ms）")
+                        }
+                        BenchMode::Pull => {
+                            format!("拉流恢复流畅（倍速 {speed:.2}x，落后 {lag:.0} ms）")
+                        }
+                    };
+                    return Some((LogLevel::Info, msg));
                 }
             }
             _ => {}
@@ -296,9 +492,10 @@ impl StreamTracker {
     }
 }
 
-/// 指标聚合器：接收来自 100 路推流线程的事件，生成供 GUI/CLI 读取的只读快照
+/// 指标聚合器：接收来自并发推流/拉流线程的事件，生成供 GUI/CLI 读取的只读快照
 #[derive(Debug)]
 pub struct MetricsAggregator {
+    mode: BenchMode,
     streams: BTreeMap<u32, StreamTracker>,
     system: SystemSnapshot,
     recent_logs: VecDeque<BenchLogEntry>,
@@ -308,6 +505,7 @@ pub struct MetricsAggregator {
 impl Default for MetricsAggregator {
     fn default() -> Self {
         Self {
+            mode: BenchMode::Push,
             streams: BTreeMap::new(),
             system: SystemSnapshot::default(),
             recent_logs: VecDeque::new(),
@@ -319,6 +517,10 @@ impl Default for MetricsAggregator {
 impl MetricsAggregator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_mode(&mut self, mode: BenchMode) {
+        self.mode = mode;
     }
 
     pub fn set_stall_threshold_ms(&mut self, ms: u64) {
@@ -414,7 +616,12 @@ impl MetricsAggregator {
                             t.metrics.timing.rtmp_create_stream_ms = Some(ms)
                         }
                         ProtocolStage::RtmpPublish => t.metrics.timing.rtmp_publish_ms = Some(ms),
-                        ProtocolStage::FirstMediaPacket => {}
+                        ProtocolStage::FirstMediaPacket => {
+                            t.metrics.timing.first_packet_ms = Some(ms)
+                        }
+                        ProtocolStage::FirstKeyframe => {
+                            t.metrics.timing.first_keyframe_ms = Some(ms)
+                        }
                     }
                 }
             }
@@ -439,17 +646,21 @@ impl MetricsAggregator {
                     t.metrics.media.push_speed = 1.0;
                 }
                 let ms = total_connect_us as f64 / 1000.0;
+                let action_word = match self.mode {
+                    BenchMode::Push => "推流",
+                    BenchMode::Pull => "拉流",
+                };
                 if recovered {
                     self.push_log(
                         stream_id,
                         LogLevel::Info,
-                        format!("重连恢复推流（建连耗时 {ms:.1} ms）"),
+                        format!("重连恢复{action_word}（建连耗时 {ms:.1} ms）"),
                     );
                 } else {
                     self.push_log(
                         stream_id,
                         LogLevel::Info,
-                        format!("建连成功进入推流（耗时 {ms:.1} ms）"),
+                        format!("建连成功进入{action_word}（耗时 {ms:.1} ms）"),
                     );
                 }
             }
@@ -463,6 +674,7 @@ impl MetricsAggregator {
                 pacing_lag_us,
             } => {
                 let threshold = self.stall_threshold_us;
+                let mode = self.mode;
                 let transition = if let Some(t) = self.streams.get_mut(&stream_id) {
                     t.record_packet(
                         now,
@@ -474,7 +686,41 @@ impl MetricsAggregator {
                         pacing_lag_us,
                         threshold,
                     );
-                    t.evaluate_backpressure(now)
+                    t.evaluate_backpressure(now, mode, threshold)
+                } else {
+                    None
+                };
+                if let Some((lvl, msg)) = transition {
+                    self.push_log(stream_id, lvl, msg);
+                }
+            }
+            PublisherEvent::PacketReceived {
+                stream_id,
+                is_video,
+                is_keyframe,
+                payload_bytes,
+                read_elapsed_us,
+                media_time_us,
+                video_gap_us,
+                pts_jumped,
+                av_sync_drift_us,
+            } => {
+                let threshold = self.stall_threshold_us;
+                let mode = self.mode;
+                let transition = if let Some(t) = self.streams.get_mut(&stream_id) {
+                    t.record_pull_packet(
+                        now,
+                        is_video,
+                        is_keyframe,
+                        payload_bytes,
+                        read_elapsed_us,
+                        media_time_us,
+                        video_gap_us,
+                        pts_jumped,
+                        av_sync_drift_us,
+                        threshold,
+                    );
+                    t.evaluate_backpressure(now, mode, threshold)
                 } else {
                     None
                 };
@@ -516,6 +762,8 @@ impl MetricsAggregator {
 
     pub fn snapshot(&mut self) -> DashboardSnapshot {
         let now = Instant::now();
+        let mode = self.mode;
+        let threshold = self.stall_threshold_us;
         let mut publishing_count = 0;
         let mut stalled_count = 0;
         let mut connecting_count = 0;
@@ -523,12 +771,17 @@ impl MetricsAggregator {
         let mut failed_count = 0;
         let mut total_bytes_sent = 0;
         let mut total_bitrate_kbps = 0.0;
+        let mut total_stall_count = 0u64;
+        let mut total_pts_jump_count = 0u64;
+        let mut global_latency_p99_ms = 0.0f64;
+        let mut global_latency_max_ms = 0.0f64;
+        let mut ttfk_values = Vec::new();
         let mut stream_list = Vec::with_capacity(self.streams.len());
 
         let mut pending_logs = Vec::new();
 
         for (&sid, tracker) in self.streams.iter_mut() {
-            if let Some((lvl, msg)) = tracker.evaluate_backpressure(now) {
+            if let Some((lvl, msg)) = tracker.evaluate_backpressure(now, mode, threshold) {
                 pending_logs.push((sid, lvl, msg));
             }
             let s = tracker.metrics.clone();
@@ -547,6 +800,17 @@ impl MetricsAggregator {
                 _ => {}
             }
             total_bytes_sent += s.media.media_bytes_sent;
+            total_stall_count += s.media.write_stall_count;
+            total_pts_jump_count += s.media.pts_jump_count;
+            if s.media.write_latency_p99_ms > global_latency_p99_ms {
+                global_latency_p99_ms = s.media.write_latency_p99_ms;
+            }
+            if s.media.write_max_ms > global_latency_max_ms {
+                global_latency_max_ms = s.media.write_max_ms;
+            }
+            if let Some(ttfk) = s.timing.first_keyframe_ms {
+                ttfk_values.push(ttfk);
+            }
             stream_list.push(s);
         }
 
@@ -554,7 +818,16 @@ impl MetricsAggregator {
             self.push_log(sid, lvl, msg);
         }
 
+        let ttfk_p95_ms = if ttfk_values.is_empty() {
+            None
+        } else {
+            ttfk_values.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((ttfk_values.len() as f64 * 0.95) as usize).min(ttfk_values.len() - 1);
+            Some(ttfk_values[idx])
+        };
+
         DashboardSnapshot {
+            mode,
             total_tasks: stream_list.len(),
             publishing_count,
             stalled_count,
@@ -563,6 +836,11 @@ impl MetricsAggregator {
             failed_count,
             total_bitrate_mbps: total_bitrate_kbps / 1000.0,
             total_bytes_sent,
+            total_stall_count,
+            total_pts_jump_count,
+            global_latency_p99_ms,
+            global_latency_max_ms,
+            ttfk_p95_ms,
             cpu_usage_percent: self.system.cpu_usage_percent,
             memory_used_mb: self.system.memory_used_mb,
             streams: stream_list,
@@ -610,7 +888,11 @@ mod tests {
             50_000,
         );
 
-        let ev = tracker.evaluate_backpressure(t0 + Duration::from_millis(3000));
+        let ev = tracker.evaluate_backpressure(
+            t0 + Duration::from_millis(3000),
+            BenchMode::Push,
+            50_000,
+        );
         assert!(ev.is_some());
         assert_eq!(tracker.metrics.state, StreamState::Stalled);
         assert_eq!(tracker.metrics.media.write_stall_count, 2);
@@ -640,7 +922,11 @@ mod tests {
             50_000,
         );
 
-        let recover = tracker.evaluate_backpressure(t0 + Duration::from_millis(5000));
+        let recover = tracker.evaluate_backpressure(
+            t0 + Duration::from_millis(5000),
+            BenchMode::Push,
+            50_000,
+        );
         assert!(recover.is_some());
         assert_eq!(tracker.metrics.state, StreamState::Publishing);
     }
@@ -681,7 +967,11 @@ mod tests {
         );
 
         // 在 t=3.8s 刷新快照（此时距离上一帧已过 800ms，处于正常节拍等待期）
-        let ev = tracker.evaluate_backpressure(t0 + Duration::from_millis(3800));
+        let ev = tracker.evaluate_backpressure(
+            t0 + Duration::from_millis(3800),
+            BenchMode::Push,
+            50_000,
+        );
         assert!(ev.is_none(), "VFR 正常等待下一帧不应误报卡顿");
         assert_eq!(tracker.metrics.state, StreamState::Publishing);
         assert!((tracker.metrics.media.push_speed - 1.0).abs() < 0.01);

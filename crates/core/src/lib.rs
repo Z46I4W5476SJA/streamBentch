@@ -5,7 +5,7 @@ pub mod metrics;
 pub mod publisher;
 pub mod state;
 
-pub use config::{BenchConfig, RampUpConfig, StreamTarget};
+pub use config::{BenchConfig, BenchMode, RampUpConfig, RtspTransport, StreamTarget};
 pub use error::{BenchError, Result};
 pub use event::{ProtocolStage, PublisherEvent};
 pub use metrics::{

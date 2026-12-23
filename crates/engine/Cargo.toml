@@ -8,6 +8,7 @@ license.workspace = true
 sb-core.workspace = true
 sb-media-source.workspace = true
 sb-publisher-ffmpeg.workspace = true
+sb-puller-ffmpeg.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true

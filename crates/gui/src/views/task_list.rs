@@ -10,7 +10,12 @@ pub struct TaskFilter {
     pub state: Option<StreamState>,
 }
 
-pub fn show(ui: &mut egui::Ui, snapshot: &DashboardSnapshot, filter: &mut TaskFilter) {
+pub fn show(
+    ui: &mut egui::Ui,
+    snapshot: &DashboardSnapshot,
+    filter: &mut TaskFilter,
+    stall_threshold_ms: f64,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new("推流任务明细")
@@ -237,9 +242,9 @@ pub fn show(ui: &mut egui::Ui, snapshot: &DashboardSnapshot, filter: &mut TaskFi
                         });
                         row.col(|ui| {
                             let wmax = s.media.write_max_ms;
-                            let wmax_color = if wmax >= 100.0 {
+                            let wmax_color = if wmax >= stall_threshold_ms {
                                 palette::RED
-                            } else if wmax >= 50.0 {
+                            } else if wmax >= stall_threshold_ms * 0.85 {
                                 palette::YELLOW
                             } else {
                                 palette::FG1

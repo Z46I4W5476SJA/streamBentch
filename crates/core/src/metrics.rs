@@ -1,3 +1,4 @@
+use crate::config::BenchMode;
 use crate::state::StreamState;
 use serde::{Deserialize, Serialize};
 
@@ -12,9 +13,13 @@ pub struct ConnectionTiming {
     pub rtmp_create_stream_ms: Option<f64>,
     pub rtmp_publish_ms: Option<f64>,
     pub total_connect_ms: Option<f64>,
+    /// 拉流首包耗时 TTFP（开始拉流到收到首个音视频 Packet）
+    pub first_packet_ms: Option<f64>,
+    /// 拉流首视频关键帧耗时 TTFK（开始拉流到收到首个关键帧）
+    pub first_keyframe_ms: Option<f64>,
 }
 
-/// 媒体级统计口径
+/// 媒体级统计口径（推流/拉流对称复用）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaMetrics {
     pub video_frames_sent: u64,
@@ -28,16 +33,26 @@ pub struct MediaMetrics {
     pub current_bitrate_kbps: f64,
     /// 平均媒体码率（kbps）
     pub average_bitrate_kbps: f64,
-    /// 写入耗时 P95 / P99 / 近256帧最大耗时（毫秒）
+    /// 写入/读取耗时 P95 / P99 / 近256帧最大耗时（毫秒）
     pub write_latency_p95_ms: f64,
     pub write_latency_p99_ms: f64,
     pub write_max_ms: f64,
-    /// 单帧发送耗时超过 stall_threshold_ms 的累计阻塞帧数
+    /// 单帧发送/接收耗时超过 stall_threshold_ms 的累计阻塞次数
     pub write_stall_count: u64,
-    /// 推流倍速（最近 2 秒窗口内 Δmedia_time / Δwall_time，正常约 1.00x）
+    /// 推流/拉流倍速（最近 2 秒窗口内 Δmedia_time / Δwall_time，正常约 1.00x）
     pub push_speed: f64,
-    /// 推流积压延迟（落后理论实时进度的毫秒数）
+    /// 推流积压/拉流落后延迟（落后理论实时进度的毫秒数）
     pub pacing_lag_ms: f64,
+    /// 拉流累计阻塞时长（毫秒）
+    pub read_stall_total_ms: f64,
+    /// 拉流近 256 帧最大相邻视频包到达间隔（毫秒）
+    pub video_gap_max_ms: f64,
+    /// 拉流检测到的视频 PTS 跳变/回退次数（服务端丢帧/跳 GOP 线索）
+    pub pts_jump_count: u64,
+    /// 拉流最新音视频 PTS 同步偏差（毫秒）
+    pub av_sync_drift_ms: f64,
+    /// 拉流最近 2 秒滑动窗口视频帧率（FPS）
+    pub video_fps: f64,
 }
 
 /// 事件日志级别
@@ -80,6 +95,7 @@ pub struct StreamMetrics {
 /// 供 GUI / CLI 读取的全局只读聚合快照
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
+    pub mode: BenchMode,
     pub total_tasks: usize,
     pub publishing_count: usize,
     pub stalled_count: usize,
@@ -88,6 +104,11 @@ pub struct DashboardSnapshot {
     pub failed_count: usize,
     pub total_bitrate_mbps: f64,
     pub total_bytes_sent: u64,
+    pub total_stall_count: u64,
+    pub total_pts_jump_count: u64,
+    pub global_latency_p99_ms: f64,
+    pub global_latency_max_ms: f64,
+    pub ttfk_p95_ms: Option<f64>,
     pub cpu_usage_percent: f32,
     pub memory_used_mb: f64,
     pub streams: Vec<StreamMetrics>,

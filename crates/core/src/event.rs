@@ -11,6 +11,7 @@ pub enum ProtocolStage {
     RtmpCreateStream,
     RtmpPublish,
     FirstMediaPacket,
+    FirstKeyframe,
 }
 
 /// 推流器向上层引擎上报的生命周期与观测事件
@@ -43,6 +44,23 @@ pub enum PublisherEvent {
     PacingReset {
         stream_id: u32,
         lag_ms: f64,
+    },
+    /// 拉流单次数据包接收统计（零解码）
+    PacketReceived {
+        stream_id: u32,
+        is_video: bool,
+        is_keyframe: bool,
+        payload_bytes: u64,
+        /// 本次 av_read_frame 阻塞耗时（微秒）
+        read_elapsed_us: u64,
+        /// 相对首帧的累计媒体时间（微秒）
+        media_time_us: Option<u64>,
+        /// 相邻视频包到达的墙钟时间间隔（微秒）
+        video_gap_us: Option<u64>,
+        /// 是否检测到视频 PTS 回退或大跳变（服务端丢帧/跳 GOP）
+        pts_jumped: bool,
+        /// 最新音视频 PTS 差值绝对值（微秒）
+        av_sync_drift_us: Option<u64>,
     },
     /// 断流或错误事件
     Disconnected {

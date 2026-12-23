@@ -1,0 +1,106 @@
+name: StreamBench Linux ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['crates/**', 'Cargo.*', '.cargo/**', '.github/workflows/linux-arm64.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    container: almalinux:8
+    defaults:
+      run:
+        shell: bash
+    env:
+      FF: 8.0.4
+      PKG: streambench-linux-arm64
+      FFMPEG_LINK_MODE: dynamic
+      FFMPEG_PKG_CONFIG_PATH: /opt/ff/lib/pkgconfig
+      PKG_CONFIG_PATH: /opt/ff/lib/pkgconfig
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native build tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          dnf -y -q install gcc gcc-c++ make binutils pkgconf-pkg-config clang clang-devel git tar xz gzip gnupg2 diffutils findutils perl-core
+          curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Verify and build FFmpeg shared libraries
+        run: |
+          set -euo pipefail
+          cd /tmp
+          src=ffmpeg-$FF.tar.xz
+          for file in "$src" "$src.asc"; do
+            curl -fsSL --retry 4 -O "https://ffmpeg.org/releases/$file"
+          done
+          curl -fsSL --retry 4 https://ffmpeg.org/ffmpeg-devel.asc -o key.asc
+          gpg --batch --import key.asc
+          gpg --batch --status-fd 1 --verify "$src.asc" "$src" > verified
+          grep '^\[GNUPG:\] VALIDSIG FCF986EA15E6E293A5644F10B4322F04D67658D8 ' verified
+          tar xf "$src"
+          cd ffmpeg-$FF
+          ./configure --prefix=/opt/ff --enable-shared --disable-static --disable-autodetect --disable-programs --disable-doc --disable-debug --enable-network > /tmp/configure.log || { tail -80 ffbuild/config.log; exit 1; }
+          grep -E '^#define CONFIG_(RTMP_PROTOCOL|FLV_MUXER|MOV_DEMUXER) 1$' config_components.h | tee /tmp/features
+          test "$(wc -l < /tmp/features)" -eq 3
+          make -j4 > /tmp/build.log
+          make install > /tmp/install.log
+      - name: Build CLI and bundle libraries
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH=/opt/ff/lib
+          rustc -V
+          cargo build --locked --release -p sb-cli
+          mkdir -p "$PKG"/{bin,lib,licenses}
+          install -m755 target/release/streambench-cli "$PKG/bin/"
+          cp -a /opt/ff/lib/*.so* "$PKG/lib/"
+          cp /tmp/ffmpeg-$FF/COPYING.LGPLv2.1 "$PKG/licenses/"
+          cp /tmp/ffmpeg-$FF.tar.xz{,.asc} "$PKG/licenses/"
+          cat > "$PKG/streambench-cli" <<'SH'
+          #!/bin/sh
+          set -eu
+          base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          export LD_LIBRARY_PATH="$base/lib"
+          exec "$base/bin/streambench-cli" "$@"
+          SH
+          chmod 755 "$PKG/streambench-cli"
+          cat > "$PKG/README.txt" <<TXT
+          StreamBench CLI Linux ARM64 / glibc 2.28 / $GITHUB_SHA
+          Run ./streambench-cli --help using the launcher in this directory.
+          FFmpeg $FF shared libraries, LGPL 2.1 or later, unmodified.
+          Source https://ffmpeg.org/releases/ffmpeg-$FF.tar.xz (included in licenses)
+          Build flags: $(head -1 /tmp/ffmpeg-$FF/ffbuild/config.log)
+          Plain RTMP only for this test. No external TLS or x264 encoder.
+          TXT
+          tar czf "$PKG.tar.gz" "$PKG"
+          sha256sum "$PKG.tar.gz" > SHA256SUMS
+      - name: Verify unpacked artifact without build prefix
+        run: |
+          set -euo pipefail
+          mv /opt/ff /opt/ff.hidden
+          sha256sum -c SHA256SUMS
+          mkdir /tmp/smoke
+          tar xf "$PKG.tar.gz" -C /tmp/smoke
+          cd "/tmp/smoke/$PKG"
+          readelf -h bin/streambench-cli | grep AArch64
+          LD_LIBRARY_PATH="$PWD/lib" ldd bin/streambench-cli | tee deps
+          ! grep -F 'not found' deps || exit 1
+          grep 'libavformat.so.62 => /tmp/smoke/' deps
+          for so in avcodec:62 avformat:62 avutil:60 avdevice:62 avfilter:11 swscale:9 swresample:6; do
+            test -f "lib/lib${so%:*}.so.${so#*:}"
+          done
+          ./streambench-cli --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streambench-linux-arm64-ffmpeg-${{ env.FF }}
+          path: |
+            streambench-linux-arm64.tar.gz
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
